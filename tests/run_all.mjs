@@ -13,6 +13,7 @@ import { detectionTests } from './detection.test.mjs';
 import { ratesFlowTests } from './rates_flow.test.mjs';
 import { splitNodeTests } from './split_nodes.test.mjs';
 import { debugDumpTests } from './debug_dump.test.mjs';
+import { canvasTableTests } from './canvas_table.test.mjs';
 
 const pad = (s, n) => {
   const t = String(s);
@@ -65,6 +66,11 @@ try {
   all.push(...(await debugDumpTests()));
 } catch (e) {
   all.push({ test: 'debugDumpTests() threw', expected: 'no throw', actual: String(e?.message || e), pass: false });
+}
+try {
+  all.push(...(await canvasTableTests()));
+} catch (e) {
+  all.push({ test: 'canvasTableTests() threw', expected: 'no throw', actual: String(e?.message || e), pass: false });
 }
 
 try {

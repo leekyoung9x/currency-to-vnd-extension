@@ -790,6 +790,244 @@
       count += sp.count;
       nodes += sp.nodes;
     } catch (_) { /* noop */ }
+    // Pass 3: canvas-rendered data tables with a search mirror
+    // (e.g., OpenRouter /logs: [data-canvas-table-body] + [data-canvas-shadow-search]).
+    try {
+      var cv = scanCanvasTables(scanRoot, rates, mode, tableSafe, hints);
+      count += cv.count;
+      nodes += cv.nodes;
+    } catch (_) { /* noop */ }
+    return { count: count, nodes: nodes };
+  }
+
+  /**
+   * Read a CSS length custom property (e.g. `--c-x-4: 817px`) from an element's
+   * inline style or computed style. Returns a finite number, or null.
+   */
+  function readCssPx(el, propName, view) {
+    if (!el || !propName) return null;
+    var raw = '';
+    try {
+      if (el.style && el.style.getPropertyValue) raw = el.style.getPropertyValue(propName);
+    } catch (_) { /* noop */ }
+    if (!raw && el.getAttribute) {
+      var st = el.getAttribute('style') || '';
+      var re = new RegExp(propName.replace(/[-/\\^$*+?.()|[\]{}]/g, '\\$&') + '\\s*:\\s*([^;]+)');
+      var m = st.match(re);
+      if (m) raw = m[1];
+    }
+    if (!raw && view && view.getComputedStyle) {
+      try { raw = view.getComputedStyle(el).getPropertyValue(propName); } catch (_) { /* noop */ }
+    }
+    if (!raw) return null;
+    var n = parseFloat(String(raw).trim());
+    return Number.isFinite(n) ? n : null;
+  }
+
+  /** Resolve a non-transparent background color from element or ancestors. */
+  function resolveCanvasBg(el, doc, view) {
+    var cur = el;
+    while (cur && cur.nodeType === 1) {
+      if (view && view.getComputedStyle) {
+        try {
+          var bg = view.getComputedStyle(cur).backgroundColor;
+          if (bg && bg !== 'transparent' && !/rgba\(\s*\d+\s*,\s*\d+\s*,\s*\d+\s*,\s*0(?:\.0+)?\s*\)/i.test(bg)) {
+            return bg;
+          }
+        } catch (_) { /* noop */ }
+      }
+      cur = cur.parentElement || cur.parentNode;
+    }
+    try {
+      var cls = (doc && doc.documentElement && doc.documentElement.className) || '';
+      if (/(?:^|\s)dark(?:\s|$)/.test(String(cls))) return '#09090b';
+    } catch (_) { /* noop */ }
+    return '#ffffff';
+  }
+
+  /**
+   * Find `{ left, width }` for column `colIdx` inside a canvas table body.
+   * Prefers `--c-x-<idx>` / `--c-w-<idx>` exposed by `[data-canvas-shadow-search]`,
+   * falling back to matching `thead th[colIdx]` bounding rect.
+   */
+  function canvasColumnGeometry(body, mirror, colIdx, view) {
+    var x = readCssPx(mirror, '--c-x-' + colIdx, view);
+    var w = readCssPx(mirror, '--c-w-' + colIdx, view);
+    if (x != null && w != null && w > 0) return { left: x, width: w };
+    try {
+      var table = body.closest ? body.closest('table') : null;
+      if (table && table.querySelectorAll) {
+        var ths = table.querySelectorAll('thead th');
+        var th = ths[colIdx];
+        if (th && th.getBoundingClientRect && body.getBoundingClientRect) {
+          var thRect = th.getBoundingClientRect();
+          var bodyRect = body.getBoundingClientRect();
+          if (thRect.width > 0) {
+            return { left: thRect.left - bodyRect.left, width: thRect.width };
+          }
+        }
+      }
+    } catch (_) { /* noop */ }
+    return null;
+  }
+
+  /**
+   * Pass 3: Overlay VND conversions onto canvas-rendered tables that expose a
+   * `[data-canvas-shadow-search]` mirror inside `[data-canvas-table-body]`.
+   * The visible pixels live on `<canvas>`, so DOM text-node replacement cannot
+   * touch them; an absolutely positioned `pointer-events: none` overlay inside
+   * the full-width body container scrolls in lockstep with the table.
+   */
+  function scanCanvasTables(scanRoot, rates, mode, tableSafe, hints) {
+    var count = 0;
+    var nodes = 0;
+    if (!scanRoot) return { count: 0, nodes: 0 };
+    var doc = scanRoot.nodeType === 9 ? scanRoot : scanRoot.ownerDocument;
+    var scope = scanRoot.nodeType === 9 ? (scanRoot.documentElement || scanRoot) : scanRoot;
+    if (!doc || !scope || !scope.querySelectorAll) return { count: 0, nodes: 0 };
+    var view = viewOf(doc);
+
+    var bodies = [];
+    if (scope.nodeType === 1 && scope.getAttribute && scope.getAttribute('data-canvas-table-body') === 'true') {
+      bodies.push(scope);
+    }
+    var found = scope.querySelectorAll('[data-canvas-table-body="true"]');
+    for (var i = 0; i < found.length; i += 1) bodies.push(found[i]);
+    if (bodies.length === 0) return { count: 0, nodes: 0 };
+
+    var usdRate = (rates && rates.USD != null) ? rates.USD : (DEFAULT_RATES.USD || '');
+
+    for (var b = 0; b < bodies.length; b += 1) {
+      var body = bodies[b];
+      var mirror = body.querySelector('[data-canvas-shadow-search="true"]');
+      if (!mirror) continue;
+
+      var rowHeight = Number(body.getAttribute('data-row-height')) || readCssPx(mirror, '--row-h', view) || 53;
+      var padX = readCssPx(mirror, '--pad-x', view);
+      if (padX == null) padX = 16;
+
+      var rowEls = mirror.querySelectorAll('[data-canvas-search-row]');
+      var entries = [];
+      var colCache = {};
+      var sigParts = [mode, String(tableSafe), String(rowHeight), String(padX), String(usdRate)];
+
+      for (var r = 0; r < rowEls.length; r += 1) {
+        var rowEl = rowEls[r];
+        var rowIdx = Number(rowEl.getAttribute('data-canvas-search-row'));
+        if (!Number.isFinite(rowIdx) || rowIdx < 0) rowIdx = r;
+        var cellEls = rowEl.querySelectorAll('[data-canvas-search-cell]');
+        for (var c = 0; c < cellEls.length; c += 1) {
+          var cellEl = cellEls[c];
+          var rawText = (cellEl.textContent || '').trim();
+          if (!rawText || !CURRENCY_HINT_RE.test(rawText)) continue;
+          var matches = detectCurrencyAmounts(rawText, rates, hints);
+          if (matches.length === 0) continue;
+          var colIdx = Number(cellEl.getAttribute('data-col-idx'));
+          if (!Number.isFinite(colIdx) || colIdx < 0) continue;
+          if (!Object.prototype.hasOwnProperty.call(colCache, colIdx)) {
+            colCache[colIdx] = canvasColumnGeometry(body, mirror, colIdx, view);
+          }
+          var geom = colCache[colIdx];
+          if (!geom) continue;
+
+          var legs = [];
+          var infos = [];
+          for (var mi = 0; mi < matches.length; mi += 1) {
+            var vnd = vndFor(matches[mi], rates);
+            if (vnd == null) continue;
+            legs.push(formatVND(vnd));
+            infos.push(rateInfo(matches[mi], rates));
+          }
+          if (legs.length === 0) continue;
+
+          entries.push({
+            rowIdx: rowIdx,
+            colIdx: colIdx,
+            left: geom.left,
+            width: geom.width,
+            raw: rawText,
+            legs: legs,
+            info: infos[0],
+          });
+          sigParts.push(rowIdx + ':' + colIdx + ':' + Math.round(geom.left) + ':' + Math.round(geom.width) + ':' + rawText);
+        }
+      }
+
+      var existing = body.querySelector(':scope > .vnd-canvas-overlay');
+      if (entries.length === 0) {
+        if (existing && existing.parentNode) {
+          selfMutating = true;
+          try { existing.parentNode.removeChild(existing); } finally { selfMutating = false; }
+        }
+        continue;
+      }
+
+      var sig = sigParts.join('|');
+      if (existing && existing.getAttribute('data-vnd-canvas-sig') === sig) {
+        continue; // Already up to date (idempotent rescan).
+      }
+
+      var overlay = doc.createElement('div');
+      overlay.setAttribute('class', 'vnd-canvas-overlay vnd-canvas-overlay--' + mode);
+      overlay.setAttribute(CONVERTED_ATTR, 'canvas');
+      overlay.setAttribute('data-vnd-canvas-sig', sig);
+      overlay.setAttribute('aria-hidden', 'true');
+      if (mode === 'replace') {
+        overlay.style.setProperty('--vnd-canvas-bg', resolveCanvasBg(body, doc, view));
+      }
+
+      var overlayCount = 0;
+      for (var ei = 0; ei < entries.length; ei += 1) {
+        var en = entries[ei];
+        var cell = doc.createElement('div');
+        cell.setAttribute('class', 'vnd-canvas-cell vnd-canvas-cell--' + mode);
+        cell.setAttribute('data-vnd-row', String(en.rowIdx));
+        cell.setAttribute('data-vnd-col', String(en.colIdx));
+        cell.style.left = en.left + 'px';
+        cell.style.top = (en.rowIdx * rowHeight) + 'px';
+        cell.style.width = en.width + 'px';
+        cell.style.height = rowHeight + 'px';
+        cell.style.paddingLeft = padX + 'px';
+        cell.style.paddingRight = padX + 'px';
+
+        if (mode === 'replace') {
+          var rep = doc.createElement('span');
+          rep.setAttribute('class', 'vnd-replace');
+          rep.setAttribute('data-original', en.raw);
+          rep.setAttribute('title', 'Gốc: ' + en.raw);
+          rep.setAttribute('data-vnd-rate', en.info);
+          rep.textContent = en.legs.join(' / ');
+          cell.appendChild(rep);
+        } else if (mode === 'hover') {
+          var hov = doc.createElement('span');
+          hov.setAttribute('class', 'vnd-hover vnd-canvas-hover-target');
+          hov.setAttribute('data-original', en.raw);
+          hov.setAttribute('data-vnd-tooltip', '≈ ' + en.legs.join(' / ') + ' (' + en.info + ')');
+          cell.appendChild(hov);
+        } else {
+          var sub = doc.createElement('span');
+          sub.setAttribute('class', 'vnd-subline');
+          sub.setAttribute('data-original', en.raw);
+          sub.setAttribute('title', en.info);
+          sub.textContent = '≈ ' + en.legs.join(' / ');
+          cell.appendChild(sub);
+        }
+
+        overlay.appendChild(cell);
+        overlayCount += en.legs.length;
+      }
+
+      selfMutating = true;
+      try {
+        if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+        body.appendChild(overlay);
+      } finally {
+        selfMutating = false;
+      }
+      count += overlayCount;
+      nodes += entries.length;
+    }
+
     return { count: count, nodes: nodes };
   }
 
@@ -811,6 +1049,12 @@
     selfMutating = true;
     try {
       els.forEach(function (el) {
+        // Canvas table overlay: just remove the injected overlay node.
+        if (el.getAttribute(CONVERTED_ATTR) === 'canvas') {
+          if (el.parentNode) el.parentNode.removeChild(el);
+          restored += 1;
+          return;
+        }
         // FIX-5 cluster mark: original DOM was never touched — drop the
         // inserted badge/subline nodes and the mark itself.
         if (el.getAttribute(CONVERTED_ATTR) === 'cluster') {
@@ -1125,6 +1369,7 @@
     collectTextNodes: collectTextNodes,
     convertTextNode: convertTextNode,
     scanSplitAmounts: scanSplitAmounts,
+    scanCanvasTables: scanCanvasTables,
     scanAndConvert: scanAndConvert,
     restoreConverted: restoreConverted,
     rescan: rescan,
